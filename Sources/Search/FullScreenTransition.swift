@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 /// Search's own way into and out of full screen: the window's own frame grows
 /// to the screen or shrinks back, easing out, laid out as it goes, with no
@@ -60,11 +61,20 @@ final class FullScreenTransition: NSObject, NSWindowDelegate {
         // The mask at the end: with .fullScreen in it the traffic lights are
         // no longer placed and AppKit moved the zoom button while still seen.
         // It sets a frame of its own, so the frame again after it.
+        // macOS's three fade as the window starts to grow, where they stood
+        // until the mask took them in one frame; back, forward and reload
+        // keep their place meanwhile, as in macOS's own transition.
+        let lights = Self.lights(of: window)
+        Self.fade(lights, to: 0)
         Self.zoom(window, to: frame, within: duration) {
             window.styleMask.insert(.fullScreen)
             window.setFrame(frame, display: true)
-            // macOS's three go with the mask: the room kept for them too.
-            Browsers.browser(for: window)?.zoomingIn = false
+            // Gone with the mask; seen again only in the menu bar's reveal.
+            lights.forEach { $0.alphaValue = 1 }
+            // Then the room they left closes with a slide, not a jump.
+            if let browser = Browsers.browser(for: window) {
+                Self.slideLights(browser) { $0.zoomingIn = false }
+            }
         }
     }
 
@@ -79,13 +89,49 @@ final class FullScreenTransition: NSObject, NSWindowDelegate {
         // Out of full screen at once, still the screen's size and laid out
         // for the window already (willExit), then it shrinks to where it was.
         let start = window.frame
+        // The three come back with the mask's going: faded in, not popped.
+        let lights = Self.lights(of: window)
+        lights.forEach { $0.alphaValue = 0 }
         window.styleMask.remove(.fullScreen)
         window.setFrame(start, display: false)
-        Self.zoom(window, to: restoreFrame ?? start, within: duration) {}
+        // The room for them opens as the window shrinks (Browser.zoomingOut).
+        if let browser = Browsers.browser(for: window), browser.zoomingOut {
+            Self.slideLights(browser) { $0.zoomingOut = false }
+        }
+        Self.fade(lights, to: 1, after: Self.lightsTime * 0.5)
+        Self.zoom(window, to: restoreFrame ?? start, within: duration) {
+            lights.forEach { $0.alphaValue = 1 }
+        }
+    }
+
+    /// How long the three take to fade, and the row beside them to slide.
+    static let lightsTime: TimeInterval = 0.22
+
+    /// macOS's own three, close, minimise and zoom.
+    static func lights(of window: NSWindow) -> [NSButton] {
+        [.closeButton, .miniaturizeButton, .zoomButton].compactMap { window.standardWindowButton($0) }
+    }
+
+    static func fade(_ lights: [NSButton], to alpha: CGFloat, after delay: TimeInterval = 0) {
+        let run = {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Motion.seconds(lightsTime)
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                lights.forEach { $0.animator().alphaValue = alpha }
+            }
+        }
+        if delay > 0, !Motion.instant { DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: run) } else { run() }
+    }
+
+    /// The room for the buttons let go or taken back with a slide: what
+    /// SideBar and TabBar lay beside the lights moves with it.
+    static func slideLights(_ browser: Browser, _ change: (Browser) -> Void) {
+        withAnimation(Motion.timed(.easeOut(duration: lightsTime))) { change(browser) }
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
         Browsers.browser(for: window)?.zoomingIn = false
+        Self.lights(of: window).forEach { $0.alphaValue = 1 }
         if window.styleMask.contains(.fullScreen) { window.styleMask.remove(.fullScreen) }
         if let restoreFrame { window.setFrame(restoreFrame, display: true) }
         window.alphaValue = 1
@@ -93,6 +139,8 @@ final class FullScreenTransition: NSObject, NSWindowDelegate {
     }
 
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        Browsers.browser(for: window)?.zoomingOut = false
+        Self.lights(of: window).forEach { $0.alphaValue = 1 }
         window.alphaValue = 1
         inner?.windowDidFailToExitFullScreen?(window)
     }

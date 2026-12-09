@@ -1498,6 +1498,8 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { note in
                 if let window = ours(note) {
                     browser.zoomingIn = false
+                    // Our own way out slides the room back in itself.
+                    browser.zoomingOut = (window.delegate as? FullScreenTransition)?.restoreFrame != nil
                     browser.fullScreen = false
                     FullScreenReveal.of(window, browser: browser).leaving()
                     // The column's picture is full screen's alone (ColumnCarry).
@@ -1515,6 +1517,7 @@ struct ContentView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
                 if let window = ours(note) {
+                    if browser.zoomingOut { FullScreenTransition.slideLights(browser) { $0.zoomingOut = false } }
                     browser.fullScreen = window.styleMask.contains(.fullScreen)
                     browser.paintGround(window)
                 }
