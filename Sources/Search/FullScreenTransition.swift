@@ -63,6 +63,8 @@ final class FullScreenTransition: NSObject, NSWindowDelegate {
         Self.zoom(window, to: frame, within: duration) {
             window.styleMask.insert(.fullScreen)
             window.setFrame(frame, display: true)
+            // macOS's three go with the mask: the room kept for them too.
+            Browsers.browser(for: window)?.zoomingIn = false
         }
     }
 
@@ -83,6 +85,7 @@ final class FullScreenTransition: NSObject, NSWindowDelegate {
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        Browsers.browser(for: window)?.zoomingIn = false
         if window.styleMask.contains(.fullScreen) { window.styleMask.remove(.fullScreen) }
         if let restoreFrame { window.setFrame(restoreFrame, display: true) }
         window.alphaValue = 1

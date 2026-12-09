@@ -1493,10 +1493,11 @@ struct ContentView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { note in
-                if let window = ours(note) { browser.fullScreen = true; FullScreenReveal.of(window, browser: browser).entering(); resting?.isHidden = true }
+                if let window = ours(note) { browser.zoomingIn = window.delegate is FullScreenTransition; browser.fullScreen = true; FullScreenReveal.of(window, browser: browser).entering(); resting?.isHidden = true }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { note in
                 if let window = ours(note) {
+                    browser.zoomingIn = false
                     browser.fullScreen = false
                     FullScreenReveal.of(window, browser: browser).leaving()
                     // The column's picture is full screen's alone (ColumnCarry).
@@ -1507,6 +1508,7 @@ struct ContentView: View {
             // on half way says so only by where the window ends up.
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
                 if let window = ours(note) {
+                    browser.zoomingIn = false
                     browser.fullScreen = window.styleMask.contains(.fullScreen)
                     browser.paintGround(window)
                 }
