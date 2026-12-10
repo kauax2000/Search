@@ -1493,13 +1493,10 @@ struct ContentView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { note in
-                if let window = ours(note) { browser.zoomingIn = window.delegate is FullScreenTransition; browser.fullScreen = true; FullScreenReveal.of(window, browser: browser).entering(); resting?.isHidden = true }
+                if let window = ours(note) { browser.fullScreen = true; FullScreenReveal.of(window, browser: browser).entering(); resting?.isHidden = true }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { note in
                 if let window = ours(note) {
-                    browser.zoomingIn = false
-                    // Our own way out slides the room back in itself.
-                    browser.zoomingOut = (window.delegate as? FullScreenTransition)?.restoreFrame != nil
                     browser.fullScreen = false
                     FullScreenReveal.of(window, browser: browser).leaving()
                     // The column's picture is full screen's alone (ColumnCarry).
@@ -1510,14 +1507,12 @@ struct ContentView: View {
             // on half way says so only by where the window ends up.
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
                 if let window = ours(note) {
-                    browser.zoomingIn = false
                     browser.fullScreen = window.styleMask.contains(.fullScreen)
                     browser.paintGround(window)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
                 if let window = ours(note) {
-                    if browser.zoomingOut { FullScreenTransition.slideLights(browser) { $0.zoomingOut = false } }
                     browser.fullScreen = window.styleMask.contains(.fullScreen)
                     browser.paintGround(window)
                 }
@@ -1784,9 +1779,9 @@ struct ContentView: View {
             window.isExcludedFromWindowsMenu = false
         }
         window.tabbingMode = .disallowed
-        // Search's own zoom into and out of full screen, in place of macOS's
-        // crossfade. Again on each setup: should SwiftUI have put its own
-        // delegate back, that one goes behind the transition anew.
+        // The delegate that asks about Markdown drafts on closing; full
+        // screen is macOS's own way in and out. Again on each setup: should
+        // SwiftUI have put its own delegate back, that one goes behind anew.
         FullScreenTransition.adopt(window)
         // No picture of the window for macOS's state restoration: Search
         // brings its windows back itself, from its own files. AppKit drew

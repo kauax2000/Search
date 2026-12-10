@@ -1,11 +1,13 @@
 import AppKit
-import SwiftUI
 
-/// Search's own way into and out of full screen: the window's own frame grows
-/// to the screen or shrinks back, easing out, laid out as it goes, with no
-/// picture of it. macOS's crossfade drew the window at its old and its new
-/// size at once, every row shown twice for a moment. The Space still slides as before, and the willEnter, didEnter,
-/// willExit and didExit notices still come, on AppKit's own timing.
+/// The window's delegate in front of SwiftUI's, kept and forwarded to: it
+/// asks about unsaved Markdown drafts before the window closes.
+///
+/// It once ran Search's own way into and out of full screen too, the window's
+/// frame growing to the screen (#2081). The page could not lay itself out at
+/// every step of that and caught up in jumps, torn for a frame, and macOS's
+/// buttons went in one frame at the end. Full screen is macOS's own again: it
+/// animates a picture of the window, so nothing is laid out half way.
 @MainActor
 final class FullScreenTransition: NSObject, NSWindowDelegate {
     /// The window's delegate before this one, SwiftUI's for its Window scene,
@@ -14,12 +16,6 @@ final class FullScreenTransition: NSObject, NSWindowDelegate {
     /// set, and a message on that list with the one behind gone would reach
     /// this one alone and crash. It lives as long as the window, as this does.
     private var inner: NSWindowDelegate?
-    /// The window's frame before full screen, where it goes back on leaving.
-    private(set) var restoreFrame: NSRect?
-
-    /// Under AppKit's own ~0.5 s, so didEnter and didExit find it there.
-    static let zoomTime: TimeInterval = 0.4
-
     nonisolated(unsafe) private static var key: UInt8 = 0
 
     /// Puts a transition in as `window`'s delegate, the one there before
@@ -46,116 +42,5 @@ final class FullScreenTransition: NSObject, NSWindowDelegate {
         guard inner?.windowShouldClose?(window) ?? true else { return false }
         guard let browser = Browsers.browser(for: window) else { return true }
         return Tab.reviewMarkdownChanges(in: ([browser] + OneWindow.siblings(of: browser)).flatMap(\.tabsWithMarkdownDrafts))
-    }
-
-    func customWindowsToEnterFullScreen(for window: NSWindow) -> [NSWindow]? {
-        restoreFrame = window.frame
-        return [window]
-    }
-
-    func window(_ window: NSWindow, startCustomAnimationToEnterFullScreenOn screen: NSScreen, withDuration duration: TimeInterval) {
-        // Below the notch, where AppKit would otherwise move the window a
-        // moment after it came in, the content seen to jump down.
-        var frame = screen.frame
-        frame.size.height -= screen.safeAreaInsets.top
-        // The mask at the end: with .fullScreen in it the traffic lights are
-        // no longer placed and AppKit moved the zoom button while still seen.
-        // It sets a frame of its own, so the frame again after it.
-        // macOS's three fade as the window starts to grow, where they stood
-        // until the mask took them in one frame; back, forward and reload
-        // keep their place meanwhile, as in macOS's own transition.
-        let lights = Self.lights(of: window)
-        Self.fade(lights, to: 0)
-        Self.zoom(window, to: frame, within: duration) {
-            window.styleMask.insert(.fullScreen)
-            window.setFrame(frame, display: true)
-            // Gone with the mask; seen again only in the menu bar's reveal.
-            lights.forEach { $0.alphaValue = 1 }
-            // Then the room they left closes with a slide, not a jump.
-            if let browser = Browsers.browser(for: window) {
-                Self.slideLights(browser) { $0.zoomingIn = false }
-            }
-        }
-    }
-
-    func customWindowsToExitFullScreen(for window: NSWindow) -> [NSWindow]? {
-        // A window that came into full screen some other way (put back so at
-        // launch) has no frame to go back to: macOS's own way out then.
-        restoreFrame == nil ? nil : [window]
-    }
-
-    func window(_ window: NSWindow, startCustomAnimationToExitFullScreenWithDuration duration: TimeInterval) {
-        // Only asked when customWindowsToExitFullScreen had a frame to give.
-        // Out of full screen at once, still the screen's size and laid out
-        // for the window already (willExit), then it shrinks to where it was.
-        let start = window.frame
-        // The three come back with the mask's going: faded in, not popped.
-        let lights = Self.lights(of: window)
-        lights.forEach { $0.alphaValue = 0 }
-        window.styleMask.remove(.fullScreen)
-        window.setFrame(start, display: false)
-        // The room for them opens as the window shrinks (Browser.zoomingOut).
-        if let browser = Browsers.browser(for: window), browser.zoomingOut {
-            Self.slideLights(browser) { $0.zoomingOut = false }
-        }
-        Self.fade(lights, to: 1, after: Self.lightsTime * 0.5)
-        Self.zoom(window, to: restoreFrame ?? start, within: duration) {
-            lights.forEach { $0.alphaValue = 1 }
-        }
-    }
-
-    /// How long the three take to fade, and the row beside them to slide.
-    static let lightsTime: TimeInterval = 0.22
-
-    /// macOS's own three, close, minimise and zoom.
-    static func lights(of window: NSWindow) -> [NSButton] {
-        [.closeButton, .miniaturizeButton, .zoomButton].compactMap { window.standardWindowButton($0) }
-    }
-
-    static func fade(_ lights: [NSButton], to alpha: CGFloat, after delay: TimeInterval = 0) {
-        let run = {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = Motion.seconds(lightsTime)
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                lights.forEach { $0.animator().alphaValue = alpha }
-            }
-        }
-        if delay > 0, !Motion.instant { DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: run) } else { run() }
-    }
-
-    /// The room for the buttons let go or taken back with a slide: what
-    /// SideBar and TabBar lay beside the lights moves with it.
-    static func slideLights(_ browser: Browser, _ change: (Browser) -> Void) {
-        withAnimation(Motion.timed(.easeOut(duration: lightsTime))) { change(browser) }
-    }
-
-    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
-        Browsers.browser(for: window)?.zoomingIn = false
-        Self.lights(of: window).forEach { $0.alphaValue = 1 }
-        if window.styleMask.contains(.fullScreen) { window.styleMask.remove(.fullScreen) }
-        if let restoreFrame { window.setFrame(restoreFrame, display: true) }
-        window.alphaValue = 1
-        inner?.windowDidFailToEnterFullScreen?(window)
-    }
-
-    func windowDidFailToExitFullScreen(_ window: NSWindow) {
-        Browsers.browser(for: window)?.zoomingOut = false
-        Self.lights(of: window).forEach { $0.alphaValue = 1 }
-        window.alphaValue = 1
-        inner?.windowDidFailToExitFullScreen?(window)
-    }
-
-    /// The window's frame animated to `frame`, easing out, ended before
-    /// AppKit's own `duration` is up; `done` once it is there.
-    static func zoom(_ window: NSWindow, to frame: NSRect, within duration: TimeInterval, done: @escaping () -> Void) {
-        window.alphaValue = 1
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = Motion.seconds(min(zoomTime, duration * 0.9))
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            context.allowsImplicitAnimation = true
-            window.animator().setFrame(frame, display: true)
-        }, completionHandler: {
-            MainActor.assumeIsolated { done() }
-        })
     }
 }

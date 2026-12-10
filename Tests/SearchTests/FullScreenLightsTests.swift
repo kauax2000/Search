@@ -41,50 +41,6 @@ final class FullScreenLightsTests: XCTestCase {
         XCTAssertFalse(browser.ownLights, "out of full screen the buttons are macOS's again")
     }
 
-    /// Zooming into full screen, macOS's three are still on screen until the
-    /// zoom ends (FullScreenTransition puts the mask in last): the room for
-    /// them stays, so back, forward and reload don't slide under them.
-    func testTheRoomStaysWhileZoomingIn() {
-        let keys = ["sidebar", "window.lightsFullScreen"]
-        let saved = keys.map { ($0, Store.settings.object(forKey: $0)) }
-        defer { for (key, value) in saved { Store.settings.set(value, forKey: key) } }
-        keys.forEach(Store.settings.removeObject(forKey:))
-
-        let browser = Browser(record: WindowRecord())
-        defer { browser.closeAll() }
-        browser.zoomingIn = true
-        browser.fullScreen = true
-        XCTAssertFalse(browser.lightsAway, "macOS's buttons are still there")
-        XCTAssertEqual(SideBar.lights(240, lightsAway: browser.lightsAway, fold: false, prefs: browser.prefs),
-                       SideBar.lights(240, lightsAway: false, fold: false, prefs: browser.prefs))
-
-        XCTAssertTrue(SettingsIndex.apply("window.lightsFullScreen", true, to: browser.prefs))
-        XCTAssertFalse(browser.ownLights, "Search's own three wait too: not two rows of them")
-
-        browser.zoomingIn = false
-        XCTAssertTrue(browser.ownLights, "once there, Search's own")
-        XCTAssertTrue(SettingsIndex.apply("window.lightsFullScreen", false, to: browser.prefs))
-        XCTAssertTrue(browser.lightsAway, "once there, the room goes")
-    }
-
-    /// Shrinking out of full screen, the room comes back with a slide as
-    /// macOS's three fade in: until then it is still away.
-    func testTheRoomWaitsWhileZoomingOut() {
-        let keys = ["sidebar", "window.lightsFullScreen"]
-        let saved = keys.map { ($0, Store.settings.object(forKey: $0)) }
-        defer { for (key, value) in saved { Store.settings.set(value, forKey: key) } }
-        keys.forEach(Store.settings.removeObject(forKey:))
-
-        let browser = Browser(record: WindowRecord())
-        defer { browser.closeAll() }
-        browser.zoomingOut = true
-        browser.fullScreen = false
-        XCTAssertTrue(browser.lightsAway, "the room opens with the slide, not at willExit")
-        XCTAssertFalse(browser.ownLights, "out of full screen the buttons are macOS's")
-        FullScreenTransition.slideLights(browser) { $0.zoomingOut = false }
-        XCTAssertFalse(browser.lightsAway)
-    }
-
     func testFindable() {
         let row = SettingsIndex.item("window.lightsFullScreen")
         XCTAssertEqual(row?.advanced, true)

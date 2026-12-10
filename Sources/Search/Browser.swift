@@ -3719,18 +3719,9 @@ final class Browser: NSObject, ObservableObject {
     /// The room kept at the top for the window's buttons is let go: in full
     /// screen, unless Settings keeps the buttons beside the tabs there, drawn
     /// by Search itself (FullScreenLights, idea 1679).
-    var lightsAway: Bool { (fullScreen && !zoomingIn || zoomingOut) && !prefs.lightsInFullScreen }
+    var lightsAway: Bool { fullScreen && !prefs.lightsInFullScreen }
     /// The window's buttons are Search's own, in the room macOS's leave.
-    var ownLights: Bool { fullScreen && !zoomingIn && prefs.lightsInFullScreen }
-    /// The window zooming into full screen (FullScreenTransition): macOS's
-    /// own three stay where they are until the zoom ends, so the room kept
-    /// for them stays too. Let go at willEnter, back, forward and reload
-    /// slid under the buttons still there and reload sat on the green one.
-    @Published var zoomingIn = false
-    /// The window shrinking out of full screen: the room for the buttons
-    /// comes back with a slide as they fade in (FullScreenTransition), not
-    /// in one frame at willExit.
-    @Published var zoomingOut = false
+    var ownLights: Bool { fullScreen && prefs.lightsInFullScreen }
     /// Search's buttons on screen: not while macOS has brought its own down
     /// with the menu bar, two rows of the same three otherwise (#2135).
     var ownLightsShown: Bool { ownLights && revealInset == 0 }
