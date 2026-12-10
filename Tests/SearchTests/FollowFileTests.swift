@@ -24,7 +24,7 @@ final class FollowFileTests: XCTestCase {
             .map { String($0.prefix { $0.isLetter || $0.isNumber }) })
         XCTAssertEqual(read, [
             "look", "navigationLeft", "sidebar", "sidePosition", "sideHides", "roomyTabs", "sideIcons", "sideWidth",
-            "sidePanelWidth", "cards", "glyph", "tabsGive", "showsTabShortcuts", "bookmarksBar", "alwaysShowsDownloads",
+            "sidePanelWidth", "cards", "glyph", "tabsGive", "showsTabShortcuts", "showsPullRequestStatus", "bookmarksBar", "alwaysShowsDownloads",
             "foldsToIcons", "instantMotion", "compactStrip",
             // Look and layout settings added since, each read again as it was
             // added: the column's slide, buttons at the top, the card in full
@@ -32,6 +32,8 @@ final class FollowFileTests: XCTestCase {
             // Liquid Glass tab, the bounce, and ⌘1–⌘9 for spaces.
             "slidesColumn", "doorsUp", "cardsInFullScreen", "squareFolded", "addressLine", "scrollbarsFade", "addressWidth", "glass", "glassGrain",
             "glassClear", "glassStyle", "liquidTabs", "bounces", "spacesOnCommand",
+            // The Liquid Glass tab on the live pinned square too (#2060).
+            "liquidPins",
             // Themes: the empty tab's background is part of the look.
             "homeTheme", "homeThemeImage", "homeTuning", "homeThemeBehindSidebar",
             // The column narrowed to icons, and the sidebar button beside the
@@ -58,8 +60,14 @@ final class FollowFileTests: XCTestCase {
             "bookmarksIconsOnly",
             // The address bar above the page or in the sidebar (#15).
             "addressPlace",
+            // The address field can float while the bar stays visible (#2200).
+            "floatingAddressOnCommand",
             // A double click beside the tabs acts as the title bar (idea 1447).
             "tabRowDoubleClickLikeTitleBar",
+            // The window's buttons beside the tabs in full screen (idea 1679).
+            "lightsInFullScreen",
+            // The menu bar over the page in full screen (#2112).
+            "menuBarOverPage",
             // The hidden column floats as a card edge to edge (#1952).
             "floatingColumn",
             // Clear keeps the tab you're on (#1976).
@@ -68,6 +76,8 @@ final class FollowFileTests: XCTestCase {
             "extensionsAtAddress",
             // Bigger pinned squares with Roomier tabs (idea 1484).
             "roomySquares",
+            // Arc's address bar: only the site, and a row on each page of a split.
+            "siteOnlyAddress", "paneToolbars", "floatingAddressOnClick",
         ])
     }
 

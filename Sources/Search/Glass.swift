@@ -61,16 +61,33 @@ extension Browser {
         if delay <= 0 { set() } else { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { set() } } }
     }
 
+    /// Whether the window should be marked opaque to the window server.
+    ///
+    /// Glass windows are clear so the Mac's blur shows behind them. In native
+    /// full screen (⌃⌘F) on a ProMotion (> 60 Hz) display, marking the window
+    /// opaque lets WindowServer enter Fullscreen Direct Scanout with variable
+    /// refresh rate, which freezes animations on macOS 26/27 until a floating
+    /// overlay (such as a NotificationCenter banner) forces compositing back
+    /// (#2002). Leaving `isOpaque` false in native full screen on > 60 Hz
+    /// displays keeps WindowServer on the regular compositing path while
+    /// keeping the solid ground colour and without enabling any glass blur.
+    nonisolated static func prefersOpaqueBacking(glassy: Bool, fullScreen: Bool, maxRefreshRate: Int) -> Bool {
+        guard !glassy else { return false }
+        if fullScreen, maxRefreshRate > 60 { return false }
+        return true
+    }
+
     /// The window under the views: clear for glass, otherwise the colour of
     /// the ground, so a resize or a slide never shows another colour at the
     /// edge for a frame.
-    func paintGround(_ window: NSWindow?) {
+    func paintGround(_ window: NSWindow?, maxRefreshRate: Int? = nil) {
         guard let window else { return }
+        let rate = maxRefreshRate ?? window.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60
+        let inFullScreen = fullScreen || window.styleMask.contains(.fullScreen)
+        window.isOpaque = Self.prefersOpaqueBacking(glassy: glassy, fullScreen: inFullScreen, maxRefreshRate: rate)
         if glassy {
-            window.isOpaque = false
             window.backgroundColor = .clear
         } else {
-            window.isOpaque = true
             window.backgroundColor = asCards ? Palette.NS.frame : Palette.NS.ground
         }
     }
@@ -84,6 +101,8 @@ struct GlassGround: View {
     let look: SpaceLook?
     /// The Mac's frosted blur whatever the style (see Browser.columnGlass).
     var frosted = false
+    /// The window's, for the colour to go with a swipe (WashMix.swift).
+    var mix: WashMix? = nil
     @Environment(\.washStrength) private var strength
     @Environment(\.washRoom) private var room
     @Environment(\.colorScheme) private var scheme
@@ -100,7 +119,14 @@ struct GlassGround: View {
             // The blur is always whole; Transparency takes the colour off it,
             // down to the glass alone.
             material
-            tint.opacity((1 - prefs.glassClear) * Self.mostTint)
+            Group {
+                if let mix {
+                    WashCrossfade(mix: mix, look: look) { tint($0).opacity($1) }
+                } else {
+                    tint(look)
+                }
+            }
+            .opacity((1 - prefs.glassClear) * Self.mostTint)
             if prefs.glassGrain > 0 {
                 Image(nsImage: Grain.tile)
                     .resizable(resizingMode: .tile)
@@ -123,9 +149,9 @@ struct GlassGround: View {
 
     /// The colour itself, at its full strength: Transparency says how much
     /// of it lies on the glass.
-    /// Toned as the wash tones it (Subtle, Rich or Vivid), so a space keeps
+    /// Toned as the wash tones it (Subtle, Rich, Vivid or Bold), so a space keeps
     /// the hue it has without glass.
-    @ViewBuilder private var tint: some View {
+    @ViewBuilder private func tint(_ look: SpaceLook?) -> some View {
         let dark = scheme == .dark
         switch look {
         case .colour(let colour)? where Spaces.wash(colour, dark: dark) != nil:
@@ -141,6 +167,60 @@ struct GlassGround: View {
             Palette.frame
         }
     }
+}
+
+/// A floating panel's ground (⌘L's and ⌘K's field and the list under it,
+/// the ⌃Tab switcher): with the window on glass, a pane of the same glass,
+/// Liquid or frosted as Settings › Glass › Style has it, over the page
+/// rather than the desktop; otherwise the plain ground it always had.
+struct PanelGround: View {
+    /// The window is glass right now (Browser.glassy).
+    let glassy: Bool
+    let style: GlassStyle
+    let cornerRadius: CGFloat
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if glassy {
+            if style == .liquid, #available(macOS 26, *) {
+                LiquidPanel(cornerRadius: cornerRadius)
+            } else {
+                FrostedPanel().clipShape(shape)
+            }
+        } else {
+            shape.fill(Palette.ground)
+        }
+    }
+}
+
+/// Liquid Glass, rounded as the panel is, bending what lies under it.
+@available(macOS 26, *)
+private struct LiquidPanel: NSViewRepresentable {
+    let cornerRadius: CGFloat
+
+    func makeNSView(context: Context) -> NSGlassEffectView {
+        let view = NSGlassEffectView()
+        view.style = .regular
+        view.cornerRadius = cornerRadius
+        return view
+    }
+
+    func updateNSView(_ view: NSGlassEffectView, context: Context) {
+        view.cornerRadius = cornerRadius
+    }
+}
+
+/// The Mac's frosted blur of what is in the window under the panel.
+private struct FrostedPanel: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .popover
+        view.blendingMode = .withinWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
 /// What is behind the window, blurred by the Mac. Kept active when the
@@ -227,7 +307,10 @@ final class GlassPanes: NSView {
 
     func unsettle() {
         settleTicket += 1
-        if hole != nil { whole() }
+        // Always whole: with no hole the one pane must still match the view's
+        // size at each layout. Born at zero, the window had no blur until the
+        // cut, 0.3 s on, after full screen and at launch (3 Dec 2026).
+        whole()
         let ticket = settleTicket
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.calm) { [weak self] in
             MainActor.assumeIsolated {

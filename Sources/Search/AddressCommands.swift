@@ -17,6 +17,7 @@ import Foundation
 enum AddressCommand: Equatable {
     case settings
     case newTab
+    case openBlankTab
     case newPrivateTab
     case newSpace
     case bookmarks
@@ -39,6 +40,7 @@ enum AddressCommand: Equatable {
         switch self {
         case .settings: return ["settings", "preferences"]
         case .newTab: return ["new tab"]
+        case .openBlankTab: return ["open blank tab"]
         case .newPrivateTab: return ["new private tab", "private tab"]
         case .newSpace: return ["new space"]
         case .bookmarks: return ["bookmarks"]
@@ -70,7 +72,7 @@ enum AddressCommand: Equatable {
         case .passwords: return "app.passwords"
         case .toggleSidebar: return "view.sidebar"
         case .menu(let id): return id
-        case .newSpace, .page: return nil
+        case .openBlankTab, .newSpace, .page: return nil
         }
     }
 
@@ -91,6 +93,7 @@ enum AddressCommand: Equatable {
         switch self {
         case .settings: browser.tuning = true
         case .newTab: browser.newTabByHand()
+        case .openBlankTab: browser.openBlankTabFromMenu()
         case .newPrivateTab: browser.newShyTab()
         case .newSpace: browser.askForSpace()
         case .bookmarks: browser.bookmarking = true
@@ -133,9 +136,10 @@ enum AddressCommand: Equatable {
     }
 
     /// Menu commands that make no sense from the field: it is already open,
-    /// there is nothing found to step through, or the key must be held.
+    /// there is nothing found to step through, or they are shortcut-only.
     private static let unoffered: Set<String> = [
         "file.openAddress", "edit.findNext", "edit.findPrevious", Command.recentTabs, "tabs.search",
+        Command.downloadsPanel,
     ]
     /// Those the menu greys out without a web page in front.
     private static let needsPage: Set<String> = [

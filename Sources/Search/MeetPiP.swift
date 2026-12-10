@@ -47,6 +47,14 @@ enum MeetPiP {
         return Store.testing && host == Store.settings.string(forKey: testHostKey)
     }
 
+    /// navigator.permissions may say "granted" from a remembered "always
+    /// allow" (Browser's queryPermission): Meet's own origin, in a tab on
+    /// Meet's page. A frame of another site inside it is answered as
+    /// anywhere else (#1905, idea 1595).
+    @MainActor static func grants(page: URL?, asker: String) -> Bool {
+        applies(page) && applies(URL(string: asker))
+    }
+
     /// Smallest and largest the panel is made, in points.
     static let smallest = NSSize(width: 240, height: 180)
     static let largest = NSSize(width: 800, height: 800)
@@ -88,6 +96,58 @@ enum MeetPiP {
               var fromEffects = function () { try { return effects.test(String(new Error().stack || '')); } catch (e) { return false; } };
               Object.defineProperty(Navigator.prototype, 'userAgent', { get: function () { return fromEffects() ? ua : chrome; }, configurable: true, enumerable: true });
               Object.defineProperty(Navigator.prototype, 'appVersion', { get: function () { return fromEffects() ? av : version; }, configurable: true, enumerable: true });
+            }
+          } catch (e) {}
+
+          // Told it is Chrome, Meet reads navigator.permissions: a site you
+          // always allow hears "granted" (Browser's queryPermission), and
+          // Meet goes straight for the camera and microphone, as in Chrome,
+          // instead of waiting at every call for a click on each of its
+          // buttons (#1905, idea 1595). WebKit, though, names no device
+          // (enumerateDevices' label and deviceId) before the page has had
+          // one, and Meet took a blank list for none (idea 1440). So the
+          // first list that comes back blank, the devices said "granted"
+          // are taken and put straight down, which Search lets in without
+          // a question as they are always allowed, and the list is asked
+          // again, named. Nothing else is asked for, and nothing kept.
+          try {
+            // Taken before Meet's scripts run, so nothing on the page can
+            // stand in for them and keep the devices that are put down.
+            var enumerate = MediaDevices.prototype.enumerateDevices, take = MediaDevices.prototype.getUserMedia;
+            var then = Promise.prototype.then, tracks = MediaStream.prototype.getTracks, stop = MediaStreamTrack.prototype.stop;
+            var forEach = Array.prototype.forEach, some = Array.prototype.some;
+            var permissions = navigator.permissions, query = permissions && permissions.query;
+            // Meet's home page holds no call: there the list is left blank,
+            // and the devices are taken on a call's page only (where Meet
+            // turns the camera on for its preview anyway).
+            var home = function () { var p = location.pathname; return p === '/' || p === '/landing' || p.indexOf('/landing/') === 0; };
+            if (enumerate && take && query && then && tracks && stop) {
+              var naming = null;
+              var state = function (name) {
+                return query.call(permissions, { name: name }).then(function (s) { return s.state; }, function () { return 'prompt'; });
+              };
+              var name = function (devices) {
+                if (!naming) naming = Promise.all([state('camera'), state('microphone')]).then(function (s) {
+                  var want = { video: s[0] === 'granted', audio: s[1] === 'granted' };
+                  if (!want.video && !want.audio) return;
+                  var taken = then.call(take.call(devices, want), function (stream) {
+                    forEach.call(tracks.call(stream), function (track) { stop.call(track); });
+                  });
+                  // A tab behind may be kept waiting: Meet's list isn't.
+                  return Promise.race([taken, new Promise(function (done) { setTimeout(done, 3000); })]);
+                }).catch(function () {});
+                return naming;
+              };
+              Object.defineProperty(MediaDevices.prototype, 'enumerateDevices', {
+                value: function enumerateDevices() {
+                  var devices = this;
+                  return enumerate.call(devices).then(function (list) {
+                    var blank = some.call(list, function (d) { return d.kind !== 'audiooutput' && !d.label; });
+                    if (!blank || home()) return list;
+                    return name(devices).then(function () { return enumerate.call(devices); });
+                  });
+                }, writable: true, configurable: true, enumerable: true
+              });
             }
           } catch (e) {}
 
@@ -339,7 +399,9 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
 
     let openerID: UUID
     let web: MeetPiPWebView
+    let container: MeetPiPContainerView
     let panel: NSPanel
+    var backButton: MeetPiPBackButton { container.backButton }
     /// Opened by Search on a tab switch, so closed when you come back.
     let auto: Bool
     let host: String
@@ -364,6 +426,7 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
         // Titled for the system's round corners, shadow and edges to size it
         // by; the bar itself see-through, empty and under the page.
         panel = NSPanel(contentRect: place, styleMask: Self.style, backing: .buffered, defer: true)
+        container = MeetPiPContainerView(frame: NSRect(origin: .zero, size: fitted), web: web)
         super.init()
         panel.title = host
         panel.titleVisibility = .hidden
@@ -384,9 +447,10 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
         panel.delegate = self
         web.navigationDelegate = self
         web.uiDelegate = self
-        web.autoresizingMask = [.width, .height]
-        web.frame = panel.contentView?.bounds ?? .zero
-        panel.contentView?.addSubview(web)
+        backButton.target = self
+        backButton.action = #selector(returnToTab)
+        panel.contentView = container
+        container.layoutSubtreeIfNeeded()
         Self.all.append(self)
         if Self.shows { panel.orderFront(nil) }
     }
@@ -400,7 +464,14 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
     /// back-to-tab does. Only for a click on the panel just now: the page
     /// can say "back" whenever it likes, and gets nothing for it otherwise.
     func back() {
-        guard ProcessInfo.processInfo.systemUptime - web.clicked < 1, let browser else { return }
+        guard ProcessInfo.processInfo.systemUptime - web.clicked < 1 else { return }
+        returnToTab()
+    }
+
+    /// Search's own back-to-tab button on the panel: closes the panel and
+    /// brings the call's tab forward directly.
+    @objc func returnToTab() {
+        guard let browser else { return }
         let id = openerID
         close()
         browser.showCall(id)
@@ -417,6 +488,7 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
         guard !closing else { return }
         closing = true
         Self.all.removeAll { $0 === self }
+        backButton.target = nil
         panel.delegate = nil
         panel.orderOut(nil)
         panel.close()
@@ -471,6 +543,7 @@ final class MeetPiPWindow: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
          "style": panel.styleMask.rawValue, "titleShown": panel.titleVisibility == .visible || !panel.titlebarAppearsTransparent,
          "buttonsShown": [NSWindow.ButtonType.miniaturizeButton, .zoomButton].contains { panel.standardWindowButton($0)?.isHidden == false },
          "closeShown": panel.standardWindowButton(.closeButton)?.isHidden == false,
+         "backShown": !backButton.isHidden,
          "firstMouse": web.acceptsFirstMouse(for: nil), "keyOnClick": panel.canBecomeKey && !panel.becomesKeyOnlyIfNeeded,
          "level": panel.level.rawValue, "frame": [panel.frame.minX, panel.frame.minY, panel.frame.width, panel.frame.height],
          "url": web.url?.absoluteString ?? ""]
@@ -516,4 +589,95 @@ final class MeetPiPWebView: WKWebView {
         else { return super.mouseUp(with: event) }
         super.mouseUp(with: away)
     }
+}
+
+/// Content view of `MeetPiPWindow`: hosts Meet's page beneath Search's own
+/// hover-revealed "Back to tab" button in the top-right corner. Holding the
+/// tracking area on the parent keeps the button visible as the pointer moves
+/// from the page onto the button.
+final class MeetPiPContainerView: NSView {
+    let web: MeetPiPWebView
+    let backButton = MeetPiPBackButton()
+    private(set) var controlsVisible = false
+
+    private static let buttonSize: CGFloat = 28
+    private static let buttonInset: CGFloat = 8
+
+    init(frame: NSRect, web: MeetPiPWebView) {
+        self.web = web
+        super.init(frame: frame)
+        wantsLayer = true
+
+        web.autoresizingMask = [.width, .height]
+        web.frame = bounds
+        addSubview(web)
+
+        let symbol = NSImage(systemSymbolName: "pip.exit", accessibilityDescription: "Back to tab")
+        let look = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+            .applying(.init(paletteColors: [.white]))
+        backButton.image = symbol?.withSymbolConfiguration(look)
+        backButton.isBordered = false
+        backButton.bezelStyle = .regularSquare
+        backButton.imagePosition = .imageOnly
+        backButton.toolTip = "Back to tab"
+        backButton.setAccessibilityLabel("Back to tab")
+        backButton.wantsLayer = true
+        backButton.layer?.backgroundColor = NSColor(white: 0.1, alpha: 0.55).cgColor
+        backButton.layer?.cornerRadius = Self.buttonSize / 2
+        backButton.alphaValue = 0
+        addSubview(backButton)
+        positionControls()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func positionControls() {
+        web.frame = bounds
+        let size = Self.buttonSize, inset = Self.buttonInset
+        backButton.frame = NSRect(x: bounds.width - size - inset, y: bounds.height - size - inset,
+                                  width: size, height: size)
+    }
+
+    override func layout() {
+        super.layout()
+        positionControls()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        setControlsVisible(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setControlsVisible(false)
+    }
+
+    func setControlsVisible(_ visible: Bool) {
+        controlsVisible = visible
+        let alpha: CGFloat = visible ? 1 : 0
+        if Store.testing {
+            backButton.alphaValue = alpha
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = Motion.seconds(0.16)
+            backButton.animator().alphaValue = alpha
+        }
+    }
+}
+
+/// First-click button so returning to the meeting tab works in one click even
+/// while another app is frontmost.
+final class MeetPiPBackButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

@@ -20,6 +20,10 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
     /// pages up when it changes.
     static let contactsOn = "window.__officeContacts = true;"
     static func contacts(_ on: Bool) -> String { "window.__officeContacts = \(on);" }
+    /// Cards and addresses saved in Search is on (Prefs.fillsCards): the
+    /// form script looks at boxes for a card (CardRelay.core). Off, it
+    /// doesn't, and costs the pages nothing.
+    @MainActor static var cards = false
 
     weak var tab: Tab?
 
@@ -39,6 +43,17 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
                 guard kind == "focus", Self.sameOrigin(message.frameInfo.securityOrigin, as: tab?.pageAddress) else { return }
             }
             switch kind {
+            case "navigationKey":
+                guard message.frameInfo.isMainFrame, let key = body["key"] as? String,
+                      let page = message.webView as? PageView, tab?.built === page,
+                      body["revision"] as? Int == page.navigationRevision,
+                      let browser = ModernKeys.browser(for: page),
+                      let binding = ModernKeys.binding(for: key, in: browser) else { return }
+                binding.run(browser)
+            case "cardSent":
+                // A form went out from the page with a card typed in, or a
+                // payment frame's card may be (Tab.cardSent asks it).
+                tab?.cardSent(body["card"] as? [String: Any])
             case "form":
                 tab?.foundSignIn()
             case "submit":
@@ -60,6 +75,18 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
                 // A box of a name and password, or one the page marks for
                 // passkeys alone ("webauthn"), which takes no password.
                 tab?.fieldFrameHost = message.frameInfo.isMainFrame ? nil : message.frameInfo.securityOrigin.host
+                // The page's own word: the box with the caret is here, not in
+                // a payment frame of another origin (CardRelay).
+                let card = body["card"] as? String
+                if body["rect"] is [String: Double] || card != nil { tab?.cardFrameLeft() }
+                // A payment frame has the caret: the page's "nothing here"
+                // is about the frame's element, and isn't heard.
+                if !(body["rect"] is [String: Double]), tab?.cardFrameFocused == true {
+                    let typing = body["typing"] as? Bool ?? false
+                    if tab?.typing != typing { tab?.typing = typing }
+                    break
+                }
+                tab?.fieldFrame = card != nil ? message.frameInfo : nil
                 if let rect = body["rect"] as? [String: Double],
                    let x = rect["x"], let y = rect["y"], let w = rect["w"], let h = rect["h"] {
                     // `wide`: a box that is clearly a sign-in's, offered the
@@ -72,16 +99,19 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
                     tab?.fieldFocused(CGRect(x: x, y: y, width: w, height: h), passwords: body["passwords"] as? Bool ?? true,
                                       name: body["name"] as? Bool ?? false, wide: body["wide"] as? Bool ?? true,
                                       code: body["code"] as? Bool ?? false,
-                                      fill: (body["contact"] as? String).map { .contact($0, box: body["box"] as? Int ?? 0) })
+                                      fill: card.map { .card($0, box: body["box"] as? Int ?? 0) }
+                                        ?? (body["contact"] as? String).map { .contact($0, box: body["box"] as? Int ?? 0) })
                 } else {
                     tab?.fieldFocused(nil)
                 }
             case "fullscreen":
                 // Late, the page's word (see immersed() below): WebKit's
-                // state has said it already. A "going" still on its way when
-                // WebKit started to give the page back is stale.
+                // state has said it already. A "going" while WebKit is still on
+                // its way in is early, our window still in view, the chrome gone
+                // before WebKit's window covered it; on its way out, stale.
                 let on = body["on"] as? Bool ?? false
-                if on, tab?.built?.fullscreenState == .exitingFullscreen { break }
+                if on, let state = tab?.built?.fullscreenState,
+                   state == .enteringFullscreen || state == .exitingFullscreen { break }
                 if tab?.immersed != on { tab?.immersed = on }
             default:
                 break
@@ -425,6 +455,10 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
           if (after.length) pass = after[0];
           else if (form && mine.length) pass = mine[0];
         }
+        return { user: nameBefore(pass), pass: pass };
+      }
+      // The last box before a password box that could hold the name.
+      function nameBefore(pass) {
         var scope = formOf(pass);
         var all = scope ? scope.querySelectorAll('input')
           : pass.getRootNode() === document ? document.querySelectorAll('input') : deepInputs();
@@ -433,7 +467,30 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
           if (all[i] === pass) break;
           if (couldBeName(all[i], !scope, blind)) user = all[i];
         }
-        return { user: user, pass: pass };
+        return user;
+      }
+      // The password box last typed or filled into, as a sign-in sends it,
+      // with its name: still a password box, or one the page's "show
+      // password" eye has turned into a text box just before the button
+      // that sends it (the same element, type="text", or a new one holding
+      // the same value: see the swap watch above). pair() looks for dots
+      // only, so a sign-in sent with its password showing was never offered
+      // a place in the keychain at all. Null unless it is still on the page
+      // and holds something.
+      function typedPair() {
+        var box = lastTyped;
+        if (!box || !box.isConnected || !box.value || !touched.has(box)) return null;
+        if (maskedBox(box) && shown(box)) return pair(box);
+        return { user: nameBefore(box), pass: box };
+      }
+      // Whether the sign-in is still on the page to see: a password box with
+      // dots, or the one typed in still showing its password in clear. A
+      // sign-in refused in place with its password showing is still a
+      // sign-in, not one that took.
+      function present() {
+        if (pair()) return true;
+        var box = lastTyped;
+        return !!(box && box.isConnected && touched.has(box) && !maskedBox(box) && shown(box));
       }
       // A box a sign-in's name could be in: one to type text, an address
       // or a phone number into, that is there to see and to type in. Not a
@@ -749,6 +806,21 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
       // The box a code was last offered under: a click on the list can take
       // the caret out of it.
       var codeAt = null;
+
+      // A payment card's boxes (CardRelay.core), looked at only with Cards
+      // and addresses saved in Search on (__officeCards, set by Tab).
+      \(CardRelay.core)
+      var cards = null;
+      function cardsOn() {
+        if (window.__officeCards !== true) return null;
+        if (!cards) {
+          cards = searchCardsCore(keepSecret);
+          try { Object.defineProperty(cards, Symbol.for('search.cards'), { value: true }); } catch (e) {}
+          window.__searchCards = cards;
+        }
+        return cards;
+      }
+      cardsOn();
 
       // A box for something on your own card in Contacts (MeCard): a name,
       // an email, a phone number, a part of an address. What the page says
@@ -1092,7 +1164,7 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         coded: function (el) { return codeBox(el || active()); },
         // Whether there is still a sign-in on the page. Asked after a
         // password went out, to tell a sign-in that took from one refused.
-        hasPassword: function () { return !!pair(); },
+        hasPassword: function () { return present(); },
         // Your card's details, picked from under a box for one: how many
         // boxes took one.
         contact: function (card, alone, box, tint) { return fillContact(card || {}, !!alone, box, tint); },
@@ -1111,7 +1183,17 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         // Unless something did a moment ago: a page that swaps the
         // password for a hash of it before sending would have the hash
         // saved instead.
-        sent: function () { if (Date.now() - offered > 2000) offer(); }
+        sent: function () { if (Date.now() - offered > 2000) offer(); cardSent(); },
+        // Where the frame the caret is in sits on the page, for a list to
+        // hang from a payment frame's box (CardRelay).
+        frameBox: function () {
+          var a = active();
+          if (!isFrame(a)) return null;
+          var r = a.getBoundingClientRect(), s = getComputedStyle(a);
+          return { x: r.left + a.clientLeft + (parseFloat(s.paddingLeft) || 0), y: r.top + a.clientTop + (parseFloat(s.paddingTop) || 0) };
+        },
+        // What a box is offered of a card, for the tests: a kind or null.
+        cardVerdict: function (el) { var c = cardsOn(); return c ? c.verdict(el || active()) : null; }
       };
       try { Object.defineProperty(window.__officeForms, mark, { value: true }); } catch (err) {}
 
@@ -1123,39 +1205,74 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
       // for the password alone, and the name is what the browser saves it
       // under.
       var offered = 0;
+      // What the sign-in held as its button was pressed (see the click
+      // below), for an offer that looks a moment later.
+      var early = null;
+      function sentPair() {
+        var both = pair();
+        // The one last typed in goes with its own name, not a sign-up
+        // form's above it; and with its password showing, too.
+        // A box out of sight never wins over one there to see: nobody types
+        // into a hidden box, so one "typed" last is the page's own doing. It
+        // is read only once nothing is left to see (the page hid the form).
+        if (lastTyped && lastTyped.isConnected && (!both || (lastTyped !== both.pass && shown(lastTyped)))) both = typedPair() || both;
+        return both;
+      }
+      function snapshot() {
+        var both = sentPair();
+        if (!both || !both.pass.value || !touched.has(both.pass)) return null;
+        return { user: both.user ? both.user.value : '', password: both.pass.value, at: Date.now() };
+      }
+      function say(user, password) {
+        offered = Date.now();
+        window.webkit.messageHandlers.officeForms.postMessage({ kind: 'submit', user: user, password: password });
+      }
       function offer() {
         if (framed) return;
-        var both = pair();
-        if (!both) {
-          var box = named();
-          var name = box ? box.value.trim() : '';
-          if (name) {
-            offered = Date.now();
-            window.webkit.messageHandlers.officeForms.postMessage({ kind: 'name', user: name });
-          }
-          return;
-        }
+        var held = early;
+        early = null;
+        var both = sentPair();
         // Only a password that was typed or filled in: one the page put
-        // there by itself is not a sign-in going out. The one last typed in
-        // goes with its own name, not a sign-up form's above it.
-        if (lastTyped && lastTyped.isConnected && lastTyped !== both.pass) both = pair(lastTyped) || both;
-        if (!both.pass.value || !touched.has(both.pass)) return;
-        offered = Date.now();
-        window.webkit.messageHandlers.officeForms.postMessage({
-          kind: 'submit',
-          user: both.user ? both.user.value : '',
-          password: both.pass.value
-        });
+        // there by itself is not a sign-in going out.
+        if (both && both.pass.value && touched.has(both.pass)) return say(both.user ? both.user.value : '', both.pass.value);
+        // The sign-in was there when its button was pressed, and the page's
+        // own click took it away before this looked: a spinner in the
+        // form's place, the form hidden while the request is out.
+        if (held && Date.now() - held.at < 1500) return say(held.user, held.password);
+        if (both) return;
+        var box = named();
+        var name = box ? box.value.trim() : '';
+        if (name) {
+          offered = Date.now();
+          window.webkit.messageHandlers.officeForms.postMessage({ kind: 'name', user: name });
+        }
       }
 
       document.addEventListener('submit', offer, true);
+      // A form with a card going out: the card typed into the page (Luhn
+      // checked), or word that a payment frame may hold one. Saved only
+      // once you say so (Browser.cardOffering).
+      var cardSaid = '', cardAt = 0;
+      function cardSent() {
+        var c = framed ? null : cardsOn();
+        if (!c) return;
+        var found = c.found();
+        var key = found ? JSON.stringify(found) : '';
+        if (key === cardSaid && Date.now() - cardAt < 3000) return;
+        cardSaid = key; cardAt = Date.now();
+        window.webkit.messageHandlers.officeForms.postMessage({ kind: 'cardSent', card: found });
+      }
+      document.addEventListener('submit', cardSent, true);
       // offer() does nothing in a frame: a frame's Enter and clicks aren't
       // looked into at all. Looking meant laying the frame out again on
       // every Enter a page's script sent (Speedometer's TodoMVC: 100 a run).
       document.addEventListener('keydown', function (e) {
         if (framed || e.key !== 'Enter') return;
         var el = active(), both = pair(el);
+        if (cards && cards.kindOf(el)) cardSent();
         if (both && (el === both.pass || el === both.user)) offer();
+        // Return in the password box with its password showing.
+        else if (el && el === lastTyped && touched.has(el)) offer();
         else if (!both && nameBox(el)) offer();
       }, true);
       // Plenty of sign-in buttons aren't in a form and never fire submit.
@@ -1163,7 +1280,14 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         var el = e.target;
         if (framed || !el || !el.closest) return;
         if (el.closest('button, input[type="submit"], [role="button"]')) {
+          // Read now, before the page's own click handler: a sign-in built
+          // in the page (React and the like, no form) often swaps the form
+          // for a spinner in that very handler, and by the time the offer
+          // below looks there is no password box left to read. Only once a
+          // password was typed on the page: any other click reads nothing.
+          early = lastTyped && lastTyped.value && touched.has(lastTyped) ? snapshot() : null;
           setTimeout(offer, 0);
+          if (cards) setTimeout(cardSent, 0);
         }
       }, true);
 
@@ -1191,11 +1315,11 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
       function look() {
         looking = null;
         if (!told) { tell(); return; }
-        if (pair()) return;
+        if (present()) return;
         told = false;
         clearTimeout(settling);
         settling = setTimeout(function () {
-          if (pair()) return;
+          if (present()) return;
           window.webkit.messageHandlers.officeForms.postMessage({ kind: 'settled' });
         }, 400);
       }
@@ -1242,7 +1366,7 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
       }
       // What the box the caret is in was judged to be: judged again when the
       // caret moves, not on every frame of a scroll, which only moves it.
-      var judged = { el: null, verdict: null, code: false, sure: false, contact: null };
+      var judged = { el: null, verdict: null, code: false, sure: false, contact: null, card: null };
       // Where a frame's boxes are on the page: its frames' places added up.
       function offset() {
         var x = 0, y = 0;
@@ -1268,8 +1392,10 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         if (scrolled !== true || judged.el !== el) {
           var seen = judge(el);
           var coded = !seen && codeBox(el);
-          judged = { el: el, verdict: seen, code: coded, sure: coded && sureCode(el),
-                     contact: !seen && !coded && window.__officeContacts === true ? contactBox(el) : null };
+          var c = !seen && !coded ? cardsOn() : null;
+          var card = c ? c.verdict(el) : null;
+          judged = { el: el, verdict: seen, code: coded, sure: coded && sureCode(el), card: card,
+                     contact: !seen && !coded && !card && window.__officeContacts === true ? contactBox(el) : null };
           if (coded) codeAt = el;
         }
         var verdict = judged.verdict;
@@ -1277,13 +1403,15 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         // A box for your name, email, phone or address: your card's
         // details hang from it.
         var contact = judged.contact;
+        // A box for a payment card: the cards saved in Search hang from it.
+        var card = judged.card;
         var rect = null;
         // A first step's name box: the accounts hang from it as from a
         // name box beside a password, and a pick puts in the name alone.
         var passwords = !!verdict;
         var name = !!(verdict && verdict.name);
         var wide = code ? judged.sure : !verdict || verdict.wide;
-        if (passwords || code || contact || forPasskeys(el)) {
+        if (passwords || code || contact || card || forPasskeys(el)) {
           var r = el.getBoundingClientRect(), at = framed ? offset() : { x: 0, y: 0 };
           if (at && r.width > 0 && r.height > 0) rect = { x: r.left + at.x, y: r.top + at.y, w: r.width, h: r.height };
         }
@@ -1291,7 +1419,7 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         // A frame the caret has left says nothing: where it went speaks,
         // and would be talked over.
         if (framed && !rect && !document.hasFocus()) return;
-        var now = typing + (rect ? ' ' + passwords + ' ' + name + ' ' + wide + ' ' + code + ' ' + contact + ' ' + rect.x + ' ' + rect.y + ' ' + rect.w + ' ' + rect.h : '');
+        var now = typing + (rect ? ' ' + passwords + ' ' + name + ' ' + wide + ' ' + code + ' ' + contact + ' ' + card + ' ' + rect.x + ' ' + rect.y + ' ' + rect.w + ' ' + rect.h : '');
         if (scrolled === true && now === said) return;
         said = now;
         if (rect && hungFrom && hungFrom !== el && contactScope(hungFrom) !== contactScope(el)) {
@@ -1307,7 +1435,8 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
           wide: wide,
           code: code,
           contact: contact,
-          box: contact ? boxId(el) : null
+          card: card,
+          box: card ? cards.idOf(el) : contact ? boxId(el) : null
         });
       }
 

@@ -187,6 +187,15 @@ extension Browser {
         sidePanel = .site(url: url, space: spaceID)
     }
 
+    /// The space's sign-ins changed: the site in the panel loads again in
+    /// its other store, as its tabs do (Browser.setSpaceSignIns).
+    func reloadSitePanel() {
+        guard case .site(let first, let space) = sidePanel, space == spaceID else { return }
+        let url = SidePanelPages.shared.siteArrived(in: self) ?? first
+        SidePanelPages.shared.loadSite(url, space: spaceID, in: self)
+        sidePanel = .site(url: url, space: spaceID)
+    }
+
     /// Closed: an extension's page is let go, as Chrome does.
     func closeSidePanel() {
         if case .page(_, _, let tab?) = sidePanel { SidePanelPages.shared.unbind(tab, in: self) }
@@ -687,6 +696,14 @@ private final class PanelDelegate: NSObject, WKNavigationDelegate, WKUIDelegate 
     func displayCapture(_ web: WKWebView, origin: WKSecurityOrigin, frame: WKFrameInfo, systemAudio: Bool,
                         decisionHandler: @escaping (Int) -> Void) {
         if #available(macOS 15.4, *) { decisionHandler(ExtensionCapture.shared.displayDecision(for: web)) } else { decisionHandler(0) }
+    }
+
+    /// navigator.permissions for the camera or microphone: what was answered
+    /// for the extension (Browser.extensionPermission, #2122).
+    @objc(_webView:queryPermission:forOrigin:completionHandler:)
+    func webView(_ webView: WKWebView, queryPermission name: String, forOrigin origin: WKSecurityOrigin,
+                 completionHandler: @escaping (WKPermissionDecision) -> Void) {
+        completionHandler(Browser.extensionPermission(name, origin: origin, in: webView))
     }
 
     /// A download the panel starts is the browser's, as from any page. The

@@ -44,6 +44,57 @@ final class LittleWindowFrameTests: XCTestCase {
         XCTAssertFalse(Links.aloneActivation.contains(.activateAllWindows))
     }
 
+    func testExternalLinkReusesASmallWindowOnlyWhenEnabled() throws {
+        let server = try LocalPageServer(["/": .init(type: "text/html", body: "<title>Link</title>")])
+        defer { server.stop() }
+        let url = server.url("/")
+        let browser = Browser(record: WindowRecord())
+        let window = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        browser.window = window
+        Browsers.register(browser)
+        defer { Browsers.discard(browser); browser.window = nil }
+
+        let prefs = browser.prefs
+        let saved = (prefs.linksFindTabs, prefs.littleLinks, prefs.asksSpaceForLinks)
+        defer { (prefs.linksFindTabs, prefs.littleLinks, prefs.asksSpaceForLinks) = saved }
+        prefs.linksFindTabs = true
+        prefs.asksSpaceForLinks = false
+
+        let blank = browser.newTab()
+        let matchingTab = browser.open(url, foreground: false)
+        LittleWindow.show(url, for: browser, front: false)
+        let little = try XCTUnwrap(LittleWindow.all.last)
+        defer { little.close() }
+
+        prefs.littleLinks = false
+        Links.arrived(url)
+        XCTAssertEqual(browser.activeID, matchingTab.id)
+        XCTAssertNotEqual(LittleWindow.fronted, little.tab.id)
+
+        browser.select(blank)
+        prefs.littleLinks = true
+        Links.arrived(url)
+        XCTAssertEqual(browser.activeID, blank.id)
+        XCTAssertEqual(LittleWindow.fronted, little.tab.id)
+    }
+
+    /// The browser's windows go back under the front window of the app
+    /// the link came from (idea 1834): its plain window, not a menu bar
+    /// item or a panel of it above, nor another app's.
+    func testTheWindowToStayBehindIsTheAppsFrontPlainWindow() {
+        let key = (pid: kCGWindowOwnerPID as String, layer: kCGWindowLayer as String, number: kCGWindowNumber as String)
+        let list: [[String: Any]] = [
+            [key.pid: NSNumber(value: 50), key.layer: NSNumber(value: 25), key.number: NSNumber(value: 1)],
+            [key.pid: NSNumber(value: 77), key.layer: NSNumber(value: 0), key.number: NSNumber(value: 2)],
+            [key.pid: NSNumber(value: 50), key.layer: NSNumber(value: 0), key.number: NSNumber(value: 3)],
+            [key.pid: NSNumber(value: 50), key.layer: NSNumber(value: 0), key.number: NSNumber(value: 4)],
+        ]
+        XCTAssertEqual(StayBehind.frontWindow(of: 50, in: list), 3)
+        XCTAssertEqual(StayBehind.frontWindow(of: 77, in: list), 2)
+        XCTAssertNil(StayBehind.frontWindow(of: 99, in: list))
+    }
+
     func testPreviewRemembersItsSizeAndPositionAfterClosing() throws {
         let saved = Store.settings.object(forKey: "little.frame")
         defer { Store.settings.set(saved, forKey: "little.frame") }

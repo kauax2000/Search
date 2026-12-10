@@ -33,6 +33,40 @@ final class FullScreenReveal: NSObject {
     /// headers; read only where it answers.
     private static let revealKey = "revealAmount"
 
+    /// One reveal to a window, not to a view: a window in full screen handed
+    /// to another browser (the profiles trading windows) takes that one's
+    /// view, and a second reveal would put a second accessory in the title
+    /// bar. The entry holds the reveal and not the window.
+    private struct Entry { weak var window: NSWindow?; let reveal: FullScreenReveal }
+    private static var kept: [ObjectIdentifier: Entry] = [:]
+
+    /// The reveal for `window`, made on first ask. Asked again for another
+    /// browser it lets the one that was in the window go with no inset, since
+    /// nothing of it is left to be pushed down, and follows the new one.
+    static func of(_ window: NSWindow, browser: Browser) -> FullScreenReveal {
+        // A freed window's reveal still observes its accessory: let that go
+        // with it, and with it the entry a new window at the same address
+        // would otherwise be taken for.
+        for (key, entry) in kept where entry.window == nil {
+            entry.reveal.leaving()
+            kept[key] = nil
+        }
+        if let reveal = kept[ObjectIdentifier(window)]?.reveal {
+            // Unless another window's reveal follows it now: after a trade
+            // the browser that left this window is in the other one.
+            if let old = reveal.browser, old !== browser,
+               !kept.values.contains(where: { $0.reveal !== reveal && $0.reveal.browser === old }) {
+                old.revealInset = 0
+            }
+            reveal.browser = browser
+            reveal.measure()
+            return reveal
+        }
+        let reveal = FullScreenReveal(window: window, browser: browser)
+        kept[ObjectIdentifier(window)] = Entry(window: window, reveal: reveal)
+        return reveal
+    }
+
     init(window: NSWindow, browser: Browser) {
         self.window = window
         self.browser = browser
@@ -94,8 +128,23 @@ final class FullScreenReveal: NSObject {
 
     /// The title bar's container: the buttons' bar's parent, which holds the
     /// accessories too. In full screen it lives in a window of its own.
-    private var container: NSView? {
-        window?.standardWindowButton(.closeButton)?.superview?.superview
+    /// Ask the window first: its close button's grandparent, as before. In
+    /// full screen, with our own buttons on, the window answers with ours
+    /// (FullScreenLights). They sit in the content the push moves, so each
+    /// pass added their slot again: 208 points after four (#2135). An answer
+    /// in the content is no good. Then walk up from our accessory, to the
+    /// outermost title bar view short of a window's root or content.
+    var container: NSView? {
+        if let window, let content = window.contentView,
+           let asked = window.standardWindowButton(.closeButton)?.superview?.superview,
+           !asked.isDescendant(of: content) { return asked }
+        guard var view = accessory?.view else { return nil }
+        while let parent = view.superview {
+            // Stop below a window's root or its content: the container sits in one.
+            if parent.superview == nil || parent === parent.window?.contentView { return view }
+            view = parent
+        }
+        return nil
     }
 
     /// The window the title bar slides in, followed as it moves.
@@ -124,6 +173,7 @@ final class FullScreenReveal: NSObject {
             inset = FullScreenReveal.inset(
                 fullScreen: true,
                 shown: barWindow.isVisible && barWindow.alphaValue > 0.01 && !bar.isHiddenOrHasHiddenAncestor,
+                inContent: bar.isDescendant(of: content),
                 revealAmount: amount,
                 contentTop: contentTop,
                 barBottom: barBottom)
@@ -139,9 +189,11 @@ final class FullScreenReveal: NSObject {
     /// once, whatever room the window already left for it, and nothing
     /// outside full screen (where the buttons' own room is kept by the bars
     /// themselves), with the title bar away, or before it has begun to slide.
-    nonisolated static func inset(fullScreen: Bool, shown: Bool, revealAmount: CGFloat?,
+    /// Nothing from a bar in the content either (`inContent`). The push moves
+    /// that bar, so each measure would add to the last (#2135).
+    nonisolated static func inset(fullScreen: Bool, shown: Bool, inContent: Bool, revealAmount: CGFloat?,
                                   contentTop: CGFloat, barBottom: CGFloat) -> CGFloat {
-        guard fullScreen, shown else { return 0 }
+        guard fullScreen, shown, !inContent else { return 0 }
         if let revealAmount, revealAmount <= 0 { return 0 }
         return max(0, (contentTop - barBottom).rounded())
     }
